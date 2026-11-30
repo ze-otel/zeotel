@@ -281,6 +281,21 @@
     if (q.get("scope")) { var cb = f.querySelector('input[name="scope[]"][value="' + q.get("scope") + '"]'); if (cb) cb.checked = true; }
     var refIn = f.querySelector('input[name="ref"]'); if (refIn) refIn.value = q.get("ref") || "";
 
+    // file type: the file field has no accept list (so phones open the full file chooser), so the extension is checked here
+    var fileIn = f.querySelector('input[type="file"]'), typeErr = null;
+    var badType = function (input) { var fl = input && input.files && input.files[0]; return !!fl && !/\.(pdf|dwg|dxf|xls|xlsx|csv|doc|docx|jpg|jpeg|png|webp|zip)$/i.test(fl.name); };
+    if (fileIn) {
+      typeErr = doc.createElement("p");
+      typeErr.className = "ferr ferr-type"; typeErr.setAttribute("role", "alert"); typeErr.hidden = true;
+      typeErr.textContent = ar ? "يرجى إرفاق ملف PDF أو Word أو Excel أو CAD (DWG/DXF) أو صورة أو ZIP." : "Please attach a PDF, Word, Excel, CAD (DWG/DXF), image or ZIP file.";
+      (fileIn.closest(".fld") || fileIn).insertAdjacentElement("afterend", typeErr);
+      fileIn.addEventListener("change", function () {
+        var bad = badType(fileIn);
+        if (bad) fileIn.value = "";
+        typeErr.hidden = !bad;
+      });
+    }
+
     var started = false;
     f.addEventListener("input", function () { if (!started) { started = true; track(f.getAttribute("name") + "_start"); } });
 
@@ -300,10 +315,12 @@
         var anyOk = emOk || phOk;
         [em, ph].forEach(function (x) { if (x) { var bad = !anyOk || (x === em && !!x.value.trim() && !emOk); x.classList.toggle("invalid", bad); x.setAttribute("aria-invalid", bad ? "true" : "false"); if (bad) { ok = false; first = first || x; } } });
       }
-      var err = f.querySelector(".ferr:not(.ferr-file)"); if (err) err.hidden = ok;
+      var err = f.querySelector(".ferr:not(.ferr-file):not(.ferr-type)"); if (err) err.hidden = ok;
       var file = f.querySelector('input[type="file"]'), fe = f.querySelector(".ferr-file");
       if (file && file.files[0] && file.files[0].size > 8 * 1024 * 1024) { ok = false; if (fe) fe.hidden = false; first = first || file; }
       else if (fe) fe.hidden = true;
+      if (file && badType(file)) { ok = false; file.value = ""; if (typeErr) typeErr.hidden = false; first = first || file; }
+      else if (typeErr) typeErr.hidden = true;
       if (!ok) { e.preventDefault(); if (first) first.focus(); track(f.getAttribute("name") + "_error"); return; }
       track(f.getAttribute("name") + "_submit");
       if (preview) { e.preventDefault(); location.href = f.getAttribute("action"); }
