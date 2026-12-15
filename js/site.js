@@ -270,6 +270,51 @@
     });
   })();
 
+  /* ---- spam protection: the server (functions/_lib/spam.js) repeats every check and silently
+     drops what fails; the checks here only help real visitors fix their input before sending */
+  var FORM_LOADED = Date.now(), MIN_FILL_MS_CLIENT = 4300;
+  var LINK_RE = /https?:|www\.|<a[\s>]|\[url|[a-z0-9-]\.[a-z]{2,}\//i;
+  var URL_FIND_RE = /(?:https?:\/\/|www\.)[^\s<>"'()]+|[a-z0-9-]+(?:\.[a-z0-9-]+)*\.[a-z]{2,}\/[^\s<>"'()]*/gi;
+  var FILE_SHARE_HOSTS = ["wetransfer.com", "we.tl", "drive.google.com", "docs.google.com", "dropbox.com", "dropboxusercontent.com", "onedrive.live.com", "1drv.ms", "sharepoint.com", "icloud.com", "box.com"];
+  var asciiDigits = function (s) { return String(s || "").replace(/[\u0660-\u0669]/g, function (d) { return d.charCodeAt(0) - 0x660; }).replace(/[\u06F0-\u06F9]/g, function (d) { return d.charCodeAt(0) - 0x6F0; }); };
+  var hasLink = function (s, allowFiles) {
+    s = String(s || "");
+    if (allowFiles) s = s.replace(URL_FIND_RE, function (u) {
+      var h = u.replace(/^https?:\/\//i, "").replace(/^www\./i, "").split(/[\/?#:\s]/)[0].toLowerCase();
+      return FILE_SHARE_HOSTS.some(function (d) { return h === d || h.slice(-d.length - 1) === "." + d; }) ? " " : u;
+    });
+    return LINK_RE.test(s);
+  };
+  var phoneOk = function (v) { v = asciiDigits(v).trim(); return !v || /^\d{7,15}$/.test(v.replace(/[\s\-.()\/]/g, "").replace(/^\+/, "").replace(/^00/, "")); };
+  var CHECK_TEXT = ar ? {
+    name: "يرجى كتابة الاسم بدون أرقام أو روابط.",
+    phone: "يرجى إدخال رقم هاتف صحيح بالأرقام فقط.",
+    link: "يرجى حذف الروابط من النموذج.",
+    linkRfq: "يرجى حذف الروابط من الرسالة. للملفات الكبيرة يمكن إرسال رابط WeTransfer أو Google Drive أو Dropbox أو OneDrive أو iCloud أو Box."
+  } : {
+    name: "Please write your name without numbers or web links.",
+    phone: "Please enter a valid phone number using digits only.",
+    link: "Please remove web links from the form.",
+    linkRfq: "Please remove web links from your message. For large files you can send a WeTransfer, Google Drive, Dropbox, OneDrive, iCloud or Box link."
+  };
+  // Cloudflare Turnstile: switched on when /api/form-config returns a site key (set in Cloudflare)
+  var turnstile = { state: "off", key: null, boxes: [] };
+  if (doc.querySelector("form[data-form]") && window.fetch) {
+    turnstile.state = "loading";
+    fetch("/api/form-config", { cache: "no-store" }).then(function (r) { return r.ok ? r.json() : {}; }).then(function (cfg) {
+      if (!cfg || !cfg.turnstileSiteKey) { turnstile.state = "off"; return; }
+      turnstile.key = cfg.turnstileSiteKey; turnstile.state = "on";
+      window.zeotelTurnstileReady = function () {
+        turnstile.boxes.forEach(function (b) {
+          window.turnstile.render(b.box, { sitekey: turnstile.key, appearance: "interaction-only", language: ar ? "ar" : "en", action: b.form.getAttribute("name"), "response-field-name": "cf-turnstile-response", "before-interactive-callback": function () { b.form.tsInteractive = true; }, "after-interactive-callback": function () { b.form.tsInteractive = false; } });
+        });
+      };
+      var s = doc.createElement("script");
+      s.src = "https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit&onload=zeotelTurnstileReady";
+      s.async = true; s.defer = true; doc.head.appendChild(s);
+    }).catch(function () { turnstile.state = "off"; });
+  }
+
   /* ---- forms */
   doc.querySelectorAll("form[data-form]").forEach(function (f) {
     ["utm_source", "utm_medium", "utm_campaign", "utm_content", "landing_page", "referrer"].forEach(function (k) {
@@ -296,11 +341,27 @@
       });
     }
 
+    // spam protection: load / send times, a slot for the Turnstile check, and one message for the field checks
+    var addHidden = function (name, val) { var i = doc.createElement("input"); i.type = "hidden"; i.name = name; i.value = val; f.appendChild(i); return i; };
+    addHidden("form_ts", String(FORM_LOADED));
+    var sentIn = addHidden("form_sent", "");
+    var checkErr = doc.createElement("p");
+    checkErr.className = "ferr ferr-check"; checkErr.setAttribute("role", "alert"); checkErr.hidden = true;
+    var genErr = f.querySelector(".ferr");
+    if (genErr) genErr.insertAdjacentElement("afterend", checkErr); else f.appendChild(checkErr);
+    var tsBox = doc.createElement("div"); tsBox.className = "ts-box";
+    var submitRow = f.querySelector(".fsubmit");
+    if (submitRow) submitRow.parentNode.insertBefore(tsBox, submitRow); else f.appendChild(tsBox);
+    turnstile.boxes.push({ box: tsBox, form: f });
+    var waitSince = 0, sendBtn = f.querySelector('button[type="submit"]'), sendLabel = sendBtn ? sendBtn.textContent : "";
+    var busy = function (on) { if (sendBtn) { sendBtn.disabled = on; sendBtn.textContent = on ? (ar ? "جارٍ الإرسال…" : "Sending…") : sendLabel; } };
+
     var started = false;
     f.addEventListener("input", function () { if (!started) { started = true; track(f.getAttribute("name") + "_start"); } });
 
     f.addEventListener("submit", function (e) {
       var ok = true, first = null;
+      ["phone", "size", "message"].forEach(function (n) { var x = f.querySelector('[name="' + n + '"]'); if (x) { x.classList.remove("invalid"); x.removeAttribute("aria-invalid"); } });
       f.querySelectorAll("[required]").forEach(function (el) {
         var v = el.type === "checkbox" ? el.checked : el.value.trim() !== "";
         if (v && el.type === "email") v = /^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(el.value.trim());
@@ -315,16 +376,40 @@
         var anyOk = emOk || phOk;
         [em, ph].forEach(function (x) { if (x) { var bad = !anyOk || (x === em && !!x.value.trim() && !emOk); x.classList.toggle("invalid", bad); x.setAttribute("aria-invalid", bad ? "true" : "false"); if (bad) { ok = false; first = first || x; } } });
       }
-      var err = f.querySelector(".ferr:not(.ferr-file):not(.ferr-type)"); if (err) err.hidden = ok;
+      var err = f.querySelector(".ferr:not(.ferr-file):not(.ferr-type):not(.ferr-check)"); if (err) err.hidden = ok;
+      // the same field checks the server makes: name without digits or links, phone digits only, no links
+      var checkMsg = "", isRfq = f.getAttribute("data-form") === "rfq";
+      var flag = function (x, msg) { if (!x) return; x.classList.add("invalid"); x.setAttribute("aria-invalid", "true"); ok = false; first = first || x; checkMsg = checkMsg || msg; };
+      var nameIn = f.querySelector('input[name="name"]'), phoneIn = f.querySelector('input[name="phone"]'), sizeIn = f.querySelector('[name="size"]'), msgIn = f.querySelector('[name="message"]');
+      if (nameIn && (/[0-9\u0660-\u0669\u06F0-\u06F9]/.test(nameIn.value) || hasLink(nameIn.value))) flag(nameIn, CHECK_TEXT.name);
+      if (phoneIn && !phoneOk(phoneIn.value)) flag(phoneIn, CHECK_TEXT.phone);
+      if (sizeIn && hasLink(sizeIn.value)) flag(sizeIn, CHECK_TEXT.link);
+      if (msgIn && hasLink(msgIn.value, isRfq)) flag(msgIn, isRfq ? CHECK_TEXT.linkRfq : CHECK_TEXT.link);
+      checkErr.textContent = checkMsg; checkErr.hidden = !checkMsg;
       var file = f.querySelector('input[type="file"]'), fe = f.querySelector(".ferr-file");
       if (file && file.files[0] && file.files[0].size > 8 * 1024 * 1024) { ok = false; if (fe) fe.hidden = false; first = first || file; }
       else if (fe) fe.hidden = true;
       if (file && badType(file)) { ok = false; file.value = ""; if (typeErr) typeErr.hidden = false; first = first || file; }
       else if (typeErr) typeErr.hidden = true;
-      if (!ok) { e.preventDefault(); if (first) first.focus(); track(f.getAttribute("name") + "_error"); return; }
+      if (!ok) { e.preventDefault(); waitSince = 0; busy(false); if (first) first.focus(); track(f.getAttribute("name") + "_error"); return; }
+      // wait until the form has been open 4 seconds and the Turnstile check has a token (at most 20 seconds), then send
+      var now = Date.now(), tokenIn = f.querySelector('[name="cf-turnstile-response"]');
+      var waited = waitSince ? now - waitSince : 0;
+      var needToken = (turnstile.state === "loading" && waited < 5000) || (turnstile.state === "on" && !(tokenIn && tokenIn.value) && (waited < 20000 || f.tsInteractive));
+      if (!preview && (now - FORM_LOADED < MIN_FILL_MS_CLIENT || needToken)) {
+        e.preventDefault();
+        if (!waitSince) {
+          waitSince = now; busy(true);
+          var retry = function () { if (!waitSince) return; if (f.requestSubmit) { f.requestSubmit(); return; } waitSince = 0; sentIn.value = String(Date.now()); track(f.getAttribute("name") + "_submit"); f.submit(); };
+          var timer = setInterval(function () { if (!waitSince) { clearInterval(timer); return; } var t2 = f.querySelector('[name="cf-turnstile-response"]'); var w = Date.now() - waitSince; var tokenReady = turnstile.state === "off" || (turnstile.state === "loading" ? w >= 5000 : (t2 && t2.value) || (w >= 20000 && !f.tsInteractive)); if (Date.now() - FORM_LOADED >= MIN_FILL_MS_CLIENT && tokenReady) { clearInterval(timer); retry(); } }, 250);
+        }
+        return;
+      }
+      waitSince = 0;
+      sentIn.value = String(Date.now());
       track(f.getAttribute("name") + "_submit");
       if (preview) { e.preventDefault(); location.href = f.getAttribute("action"); }
-      else { var b = f.querySelector('button[type="submit"]'); if (b) { b.disabled = true; b.textContent = ar ? "جارٍ الإرسال…" : "Sending…"; } }
+      else busy(true);
     });
   });
 

@@ -9,13 +9,16 @@
  * Needs two environment variables in Cloudflare Pages:
  *   RESEND_API_KEY  the Resend API key
  *   FORM_TO         the address that receives the form emails
+ * Spam checks (honeypot, timing, links, field checks, Turnstile) are in spam.js.
  */
+
+import { spamReason } from "./spam.js";
 
 const RESEND_URL = "https://api.resend.com/emails";
 const FROM = "ZE-OTEL Website <onboarding@resend.dev>";
 const MAX_ATTACHMENT_BYTES = 8 * 1024 * 1024;
-const HONEYPOT = "company_website";
-const NOT_LISTED = new Set([HONEYPOT, "attachment"]);
+// Not listed in the email: the honeypot, the file itself and the spam-check fields.
+const NOT_LISTED = new Set(["company_website", "attachment", "form_ts", "form_sent", "cf-turnstile-response"]);
 // Order of the "Tracking" block; "utm_*" stands for every utm_ field, in form order.
 const TRACKING_ORDER = ["form-name", "lang", "page", "ref", "utm_*", "landing_page", "referrer"];
 
@@ -31,9 +34,15 @@ export async function handleFormPost(context, thankYouPath) {
     return redirect();
   }
 
-  // Spam: bots fill the hidden honeypot field. Skip sending, show the thank-you page anyway.
-  const honeypot = formData.get(HONEYPOT);
-  if (honeypot !== null && (typeof honeypot !== "string" || honeypot.trim() !== "")) {
+  // Spam: drop silently and show the thank-you page anyway, so bots learn nothing.
+  let reason = null;
+  try {
+    reason = await spamReason(formData, env, request);
+  } catch (err) {
+    console.error("Form: spam check failed", err);
+  }
+  if (reason) {
+    console.warn(`Form dropped (${reason}): ${formData.get("form-name") || "form"}`);
     return redirect();
   }
 
